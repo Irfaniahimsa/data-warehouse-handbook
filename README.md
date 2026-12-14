@@ -1,221 +1,150 @@
-# Dari Data Mentah ke Keputusan Bisnis
-### Panduan praktis membangun Data Warehouse modern: Cloud DWH & ELT → Physical Design → Data Mart
+# Catatan Belajar Data Warehouse: Cloud DWH, ELT, Physical Design, dan Data Mart
 
-![Topic](https://img.shields.io/badge/topic-Data%20Warehouse-blue)
-![Level](https://img.shields.io/badge/level-beginner%20→%20intermediate-green)
-![SQL](https://img.shields.io/badge/SQL-DuckDB%20%7C%20BigQuery%20%7C%20Snowflake%20%7C%20Redshift-orange)
-![Demo](https://img.shields.io/badge/demo-runnable-success)
+Ditulis oleh [Nama Kamu], [Program Studi, Universitas], Desember 2026.
 
-> **Penulis:** [Nama Kamu] · [Program Studi / Universitas] · Desember 2026
-> **Waktu baca:** ± 25 menit · **Kode:** folder [`demo/`](demo/) bisa langsung dijalankan di laptop
+Semester ini saya mengambil mata kuliah Data Warehouse. Tiga materi yang paling lama saya pahami adalah cloud data warehouse beserta ETL/ELT, physical design, dan data mart. Di kelas ketiganya dibahas terpisah per pertemuan. Saya baru benar-benar paham hubungan ketiganya setelah mencoba membangun warehouse kecil sendiri.
 
----
+Tulisan ini adalah catatan dari proses itu. Contoh yang saya pakai adalah toko online fiktif bernama TokoKita. Semua kode SQL di artikel ini ada di folder [`demo/`](demo/) dan bisa dijalankan di laptop memakai DuckDB, tanpa akun cloud.
 
-## TL;DR
+Isi:
 
-- **Cloud Data Warehouse** memisahkan *storage* dan *compute*, sehingga kita bisa menyimpan data sebanyak apa pun dengan murah dan hanya membayar tenaga komputasi saat dipakai. Inilah yang membuat pola **ELT** (load dulu, transform belakangan) jadi standar baru.
-- **Physical design** adalah keputusan "di mana dan bagaimana data disimpan secara fisik" (partisi, clustering, distribusi, tipe data, materialisasi). Model logis yang bagus tetap bisa lambat dan mahal kalau desain fisiknya asal.
-- **Data mart** adalah "etalase" data untuk satu departemen. Bangun mart **dari** warehouse inti yang memakai dimensi bersama (*conformed dimensions*), jangan langsung dari sistem sumber, supaya angka antartim tidak saling bertabrakan.
-- Semua konsep di artikel ini saya praktikkan dalam **mini warehouse "TokoKita"** (DuckDB + SQL): staging, star schema, SCD Type 2, incremental load, dua data mart, dan 8 data quality test.
+1. [Kenapa perlu data warehouse](#1-kenapa-perlu-data-warehouse)
+2. [Cloud data warehouse dan ETL/ELT](#2-cloud-data-warehouse-dan-etlelt)
+3. [Physical design dan implementasi](#3-physical-design-dan-implementasi)
+4. [Data mart](#4-data-mart)
+5. [Menjalankan demo](#5-menjalankan-demo)
+6. [Penutup](#6-penutup)
+7. [Referensi](#7-referensi)
 
 ---
 
-## Daftar Isi
+## 1. Kenapa perlu data warehouse
 
-0. [Kenapa Kita Butuh Data Warehouse?](#0-kenapa-kita-butuh-data-warehouse)
-1. [Bagian 1 — Cloud Data Warehouse & ETL/ELT](#bagian-1--cloud-data-warehouse--etlelt)
-2. [Bagian 2 — Physical Design & Implementasi Data Warehouse](#bagian-2--physical-design--implementasi-data-warehouse)
-3. [Bagian 3 — Data Mart Development](#bagian-3--data-mart-development)
-4. [Menyatukan Semuanya: Arsitektur End-to-End](#4-menyatukan-semuanya-arsitektur-end-to-end)
-5. [Hands-on: Menjalankan Mini Warehouse TokoKita](#5-hands-on-menjalankan-mini-warehouse-tokokita)
-6. [Kesalahan Umum yang Saya Temui](#6-kesalahan-umum-yang-saya-temui)
-7. [Penutup](#7-penutup)
-8. [Referensi](#8-referensi)
+Misalnya TokoKita memakai PostgreSQL untuk aplikasinya. Setiap checkout, pembatalan, dan perubahan alamat tercatat di sana. Database seperti ini disebut OLTP. Desainnya ditujukan untuk banyak transaksi kecil yang cepat: ambil satu order, ubah satu status.
 
----
+Masalah muncul ketika ada yang bertanya, "Revenue per kategori per kota tiga bulan terakhir berapa?" Query seperti itu harus memindai jutaan baris. Kalau dijalankan di database aplikasi, checkout pelanggan bisa ikut melambat. Data iklan dan data gudang juga tidak ada di database itu. Selain itu, database aplikasi hanya menyimpan kondisi terakhir. Kalau pelanggan pindah dari Surabaya ke Bali, kolom `city` langsung ditimpa. Laporan penjualan bulan lalu pun ikut berubah, seolah-olah semua transaksinya terjadi di Bali.
 
-## 0. Kenapa Kita Butuh Data Warehouse?
+Data warehouse adalah database terpisah yang dibuat khusus untuk analisis. Isinya data dari banyak sumber, riwayatnya disimpan, dan strukturnya diatur supaya mudah di-query.
 
-Bayangkan sebuah e-commerce fiktif bernama **TokoKita**. Setiap detik ada orang yang checkout, membatalkan pesanan, atau mengganti alamat. Semua itu tercatat di database aplikasi (biasanya PostgreSQL/MySQL), sebuah sistem **OLTP** (*Online Transaction Processing*).
-
-Lalu suatu pagi, manajer bertanya:
-
-> *"Berapa revenue per kategori per kota selama 3 bulan terakhir, dan pelanggan mana yang paling loyal?"*
-
-Kalau query ini dijalankan langsung di database aplikasi, ada tiga masalah:
-
-1. **Mengganggu transaksi.** Query analitik memindai jutaan baris; checkout pelanggan bisa ikut melambat.
-2. **Datanya tersebar.** Data order ada di aplikasi, data iklan di Google Ads, data gudang di spreadsheet.
-3. **Tidak ada riwayat.** Database aplikasi menyimpan *kondisi sekarang*. Kalau pelanggan pindah dari Surabaya ke Bali, kota lamanya tertimpa, sehingga laporan penjualan bulan lalu ikut "pindah" ke Bali.
-
-Data warehouse menyelesaikan tiga masalah itu: sebuah database **terpisah**, **terintegrasi**, **menyimpan riwayat**, dan **dioptimalkan untuk membaca & menganalisis**, bukan untuk menulis transaksi.
-
-| Aspek | OLTP (database aplikasi) | OLAP (data warehouse) |
+| | Database aplikasi (OLTP) | Data warehouse (OLAP) |
 |---|---|---|
-| Tujuan | Menjalankan bisnis (insert/update cepat) | Menganalisis bisnis (scan & agregasi besar) |
-| Pola query | Ambil/ubah 1 baris (`WHERE id = 123`) | Agregasi jutaan baris (`GROUP BY bulan, kota`) |
-| Desain skema | Ternormalisasi (3NF), menghindari duplikasi | Dimensional (star schema), mudah di-query |
-| Penyimpanan | Row-oriented | Umumnya **column-oriented** |
-| Data | Kondisi terkini | Historis, bertahun-tahun |
-| Pengguna | Aplikasi | Analyst, BI dashboard, data scientist, model ML |
-
-Sekarang, bagaimana membangunnya di era cloud?
+| Pola query | Ambil atau ubah sedikit baris | Agregasi jutaan baris |
+| Skema | Ternormalisasi (3NF) | Dimensional (star schema) |
+| Penyimpanan | Per baris | Umumnya per kolom |
+| Riwayat | Kondisi terkini saja | Bertahun-tahun |
 
 ---
 
-## Bagian 1 — Cloud Data Warehouse & ETL/ELT
+## 2. Cloud data warehouse dan ETL/ELT
 
-### 1.1 Apa yang Berubah Saat Data Warehouse Pindah ke Cloud?
+### Apa bedanya dengan warehouse lama
 
-Dulu, membangun data warehouse berarti membeli server (atau *appliance*) yang ukurannya ditebak untuk kebutuhan 3–5 tahun ke depan. Kalau tebakan terlalu kecil, sistem lambat; kalau terlalu besar, uang terbuang. Storage dan compute "terkunci" di mesin yang sama.
+Dulu perusahaan membeli server untuk warehouse dan menebak kapasitasnya untuk beberapa tahun ke depan. Storage dan compute ada di mesin yang sama. Kalau butuh compute lebih besar, storage ikut dibeli walaupun tidak perlu.
 
-Cloud data warehouse mengubah permainan dengan **memisahkan storage dan compute**:
+Di cloud data warehouse, storage dan compute dipisah. Data disimpan sekali di object storage dalam format kolumnar yang terkompresi. Compute bisa dinyalakan, diperbesar, atau dimatikan sesuai kebutuhan, dan beberapa cluster compute bisa membaca data yang sama.
 
 ```mermaid
 flowchart TB
-    subgraph Users["Pengguna"]
-        BI["Dashboard BI"]
-        DA["Data Analyst"]
-        ML["Data Scientist / ML"]
+    subgraph Compute["Compute (bisa diperbesar atau dimatikan)"]
+        C1["Cluster untuk dashboard"]
+        C2["Cluster untuk job ELT malam"]
+        C3["Cluster untuk data scientist"]
     end
-
-    subgraph Compute["Compute Layer — bisa diperbesar/dimatikan kapan saja"]
-        C1["Cluster / Warehouse A<br/>untuk dashboard"]
-        C2["Cluster / Warehouse B<br/>untuk ELT malam hari"]
-        C3["Cluster / Warehouse C<br/>untuk eksperimen ML"]
+    subgraph Storage["Storage (object storage, kolumnar)"]
+        S[("Satu salinan data")]
     end
-
-    subgraph Storage["Storage Layer — object storage, columnar, terkompresi"]
-        S[("Satu salinan data<br/>untuk semua")]
-    end
-
-    BI --> C1
-    DA --> C1
-    ML --> C3
     C1 --> S
     C2 --> S
     C3 --> S
 ```
 
-Apa artinya dalam praktik?
+Dampaknya terasa dalam pekerjaan sehari-hari. Job transformasi malam hari bisa memakai cluster besar selama 20 menit lalu dimatikan, sementara dashboard siang hari memakai cluster kecil tersendiri. Keduanya tidak saling berebut resource. Penyimpanan kolumnar juga membuat `SUM(revenue)` cukup membaca satu kolom, bukan seluruh baris.
 
-- **Elastis.** Job ELT malam hari bisa memakai compute besar selama 20 menit, lalu dimatikan. Dashboard siang hari memakai compute kecil yang terpisah, sehingga keduanya tidak saling berebut resource.
-- **Bayar sesuai pakai.** Data disimpan di object storage yang murah; biaya terbesar muncul hanya saat query berjalan.
-- **Columnar storage + kompresi.** Query `SELECT SUM(revenue)` hanya membaca kolom `revenue`, bukan seluruh baris. Ini sebabnya warehouse bisa memindai miliaran baris dalam hitungan detik.
-- **MPP (Massively Parallel Processing).** Satu query dipecah ke banyak node yang bekerja paralel.
-- **Managed service.** Backup, patching, high availability, dan scaling diurus vendor. Tim data bisa fokus ke modelling.
+Platform yang dibahas di kelas dan yang saya baca dokumentasinya:
 
-### 1.2 Peta Pemain Cloud Data Warehouse
-
-| Platform | Model compute | Cara "mengatur" data fisik | Cocok untuk |
-|---|---|---|---|
-| **Google BigQuery** | Serverless; bayar per data yang dipindai (on-demand) atau kapasitas slot | Partitioning (tanggal/integer) + clustering hingga 4 kolom | Tim yang tidak mau mengelola infrastruktur sama sekali, ekosistem GCP |
-| **Snowflake** | *Virtual warehouse* (cluster compute) yang bisa di-resize & auto-suspend; multi-cloud | Micro-partition otomatis; clustering key opsional untuk tabel sangat besar | Multi-cloud, banyak tim dengan beban kerja berbeda, data sharing |
-| **Amazon Redshift** | Cluster provisioned (RA3) atau Redshift Serverless | Distribution style (AUTO/EVEN/KEY/ALL) + sort key | Ekosistem AWS, kontrol tuning lebih detail |
-| **Azure Synapse / Microsoft Fabric Warehouse** | Dedicated/serverless SQL pool; Fabric berbasis kapasitas | Distribusi hash/round-robin/replicated | Ekosistem Microsoft & Power BI |
-| **Databricks SQL (Lakehouse)** | SQL warehouse di atas Delta Lake | Partitioning, Z-order / liquid clustering | Tim yang menggabungkan data engineering, ML, dan BI dalam satu platform |
-
-> [!NOTE]
-> Tidak ada "yang terbaik". Pemilihan biasanya ditentukan oleh cloud yang sudah dipakai perusahaan, pola biaya yang diinginkan (per-query vs per-jam), dan seberapa banyak kontrol tuning yang dibutuhkan tim.
-
-### 1.3 ETL vs ELT: Bukan Sekadar Urutan Huruf
-
-Kedua pola punya tiga langkah yang sama: **Extract** (ambil dari sumber), **Transform** (bersihkan, gabungkan, hitung), dan **Load** (masukkan ke warehouse). Bedanya ada di **di mana transformasi terjadi**.
-
-```mermaid
-flowchart LR
-    subgraph ETL["ETL — Transform sebelum Load"]
-        direction LR
-        A1[(Sumber)] --> B1["Server ETL<br/>Informatica, SSIS, Talend, Spark"]
-        B1 -->|"data sudah bersih"| C1[(Warehouse)]
-    end
-```
-
-```mermaid
-flowchart LR
-    subgraph ELT["ELT — Load dulu, Transform di dalam warehouse"]
-        direction LR
-        A2[(Sumber)] -->|"apa adanya"| B2[(Warehouse: raw)]
-        B2 -->|"SQL / dbt"| C2[(Warehouse: model bersih)]
-    end
-```
-
-**Kenapa ELT jadi populer?** Karena asumsi lamanya sudah berubah. ETL lahir di masa ketika compute warehouse mahal dan terbatas, sehingga data harus "dirapikan" di server lain sebelum masuk. Di cloud, warehouse adalah mesin komputasi paling kuat yang kita punya, jadi lebih masuk akal membawa data mentah ke sana lalu mentransformasinya dengan SQL.
-
-Keuntungan tambahan ELT yang sering terlupakan: **data mentah tetap tersimpan**. Kalau logika bisnis berubah (misalnya definisi "pelanggan aktif" diganti), kita cukup menjalankan ulang transformasi; tidak perlu menarik ulang data dari sumber.
-
-| Pertanyaan | ETL | ELT |
+| Platform | Cara compute dibayar/diatur | Cara mengatur data secara fisik |
 |---|---|---|
-| Di mana transformasi berjalan? | Server/engine terpisah | Di dalam warehouse (SQL) |
-| Data mentah disimpan di warehouse? | Biasanya tidak | Ya (layer *raw*) |
-| Skill utama | Tool ETL khusus, Java/Python | SQL (+ dbt, versi kontrol, testing) |
-| Fleksibilitas mengubah logika | Rendah (harus extract ulang) | Tinggi (re-run transformasi) |
-| Waktu sampai data tersedia | Lebih lambat (tunggu transform) | Cepat (load dulu) |
-| Risiko | Pipeline kompleks di luar warehouse | Biaya compute membengkak, "data swamp" jika tidak dikelola |
+| Google BigQuery | Serverless, on-demand per data yang dipindai atau kapasitas slot | Partition + cluster (maks. 4 kolom) |
+| Snowflake | Virtual warehouse yang bisa di-resize dan auto-suspend | Micro-partition otomatis, clustering key opsional |
+| Amazon Redshift | Cluster provisioned atau Serverless | Distribution style + sort key |
+| Azure Synapse / Fabric | SQL pool atau kapasitas Fabric | Distribusi hash, round-robin, replicated |
+| Databricks SQL | SQL warehouse di atas Delta Lake | Partition, Z-order, liquid clustering |
 
-#### Kapan ETL masih jadi pilihan yang tepat?
+Pilihan platform biasanya mengikuti cloud yang sudah dipakai perusahaan. Saya tidak menemukan alasan teknis yang membuat salah satunya selalu lebih unggul.
 
-ELT bukan jawaban untuk semua kasus. ETL (atau setidaknya *transform* sebagian sebelum load) masih masuk akal ketika:
+### ETL dan ELT
 
-- **Data sensitif tidak boleh mendarat mentah.** Misalnya NIK atau nomor rekening harus di-*mask*/di-*hash* sebelum masuk warehouse karena regulasi.
-- **Data sangat besar tapi hanya sebagian kecil yang berguna.** Log IoT berukuran terabyte per hari yang cukup diagregasi per menit.
-- **Transformasi berat non-SQL.** Parsing gambar, NLP, atau logika kompleks yang lebih cocok di Spark/Python.
-- **Warehouse on-premise lama** dengan compute terbatas.
+Langkahnya sama: extract dari sumber, transform, lalu load ke warehouse. Bedanya ada di tempat transformasi dijalankan.
 
-Dalam praktik modern, yang sering terjadi adalah **hybrid**: tool EL (Fivetran, Airbyte, Datastream, AWS DMS) memindahkan data apa adanya, sedikit transformasi ringan dilakukan saat ingest (misalnya masking), dan sisanya dikerjakan dengan SQL/dbt di dalam warehouse.
+```mermaid
+flowchart LR
+    subgraph ETL
+        A1[(Sumber)] --> B1[Server ETL] --> C1[(Warehouse)]
+    end
+    subgraph ELT
+        A2[(Sumber)] --> B2[(Warehouse: raw)] -->|SQL / dbt| C2[(Warehouse: model)]
+    end
+```
 
-### 1.4 Layer di Dalam Warehouse: Raw → Staging → Core → Mart
+Pada ETL, data dibersihkan di server lain (Informatica, SSIS, Talend, Spark) sebelum masuk warehouse. Pola ini masuk akal di zaman compute warehouse masih mahal. Pada ELT, data mentah langsung dimuat, lalu diolah dengan SQL di dalam warehouse. Karena compute cloud warehouse mudah diperbesar, pekerjaan beratnya dipindah ke sana.
 
-ELT bukan berarti "semua tabel ditumpuk di satu schema". Pola yang umum adalah memisahkan data berdasarkan tingkat kematangannya. Databricks mempopulerkan istilah **medallion architecture** (bronze → silver → gold); di komunitas dbt lebih dikenal sebagai **staging → intermediate → marts**. Idenya sama:
+Keuntungan ELT yang baru saya sadari saat mengerjakan demo: data mentahnya tetap tersimpan. Waktu saya salah menulis logika pembersihan status order, saya cukup memperbaiki SQL lalu menjalankannya ulang. Saya tidak perlu menarik data dari sumber lagi.
 
-| Layer | Isi | Aturan main | Di demo TokoKita |
-|---|---|---|---|
-| **Raw / Bronze** | Salinan persis dari sumber + metadata `_loaded_at` | Append-only, jangan diubah | `raw.orders`, `raw.customers` (semua kolom `VARCHAR`) |
-| **Staging / Silver** | Data dibersihkan: tipe data benar, nama seragam, duplikat dibuang | Grain sama dengan sumber, 1 sumber = 1 model | `staging.stg_orders`, dll. (VIEW) |
-| **Core / Gold** | Model dimensional: fakta & dimensi terintegrasi | *Single source of truth* | `core.fact_sales`, `core.dim_customer` |
-| **Mart** | Tabel siap pakai untuk satu tim/use case | Dibangun dari core, bukan dari raw | `mart_sales.*`, `mart_marketing.*` |
+| | ETL | ELT |
+|---|---|---|
+| Transformasi | Di luar warehouse | Di dalam warehouse |
+| Data mentah di warehouse | Biasanya tidak ada | Ada |
+| Kalau logika bisnis berubah | Extract ulang | Jalankan ulang SQL |
+| Risiko | Pipeline di luar warehouse jadi rumit | Biaya compute naik kalau query asal-asalan |
 
-Contoh transformasi di layer staging dari demo: data mentah datang "kotor" (status `' Completed '`, `'SHIPPED'`, kota huruf kecil), lalu distandarkan:
+ETL masih dipakai dalam beberapa kondisi. Contohnya kalau ada data sensitif seperti NIK yang harus di-mask sebelum masuk warehouse. Begitu juga log IoT berukuran terabyte yang cukup disimpan dalam bentuk agregat, atau transformasi yang tidak bisa ditulis dengan SQL. Dalam praktiknya banyak tim memakai campuran: tool seperti Airbyte atau Fivetran memindahkan data apa adanya, transformasi ringan dilakukan saat ingest, dan sisanya diolah dengan SQL atau dbt.
+
+### Lapisan di dalam warehouse
+
+Dalam pola ELT, data tidak ditaruh di satu schema saja. Databricks menyebut pembagiannya bronze, silver, dan gold (medallion architecture). Di dbt istilahnya staging, intermediate, dan marts. Di demo saya memakai empat schema:
+
+- `raw`: salinan persis dari sumber. Semua kolom bertipe `VARCHAR` dan ada kolom `_loaded_at`. Isinya tidak pernah diubah, hanya ditambah.
+- `staging`: tipe data dibetulkan, teks diseragamkan, duplikat dibuang. Bentuknya view.
+- `core`: tabel fakta dan dimensi.
+- `mart_sales` dan `mart_marketing`: tabel yang langsung dipakai tim.
+
+Data mentah di demo sengaja saya buat berantakan. Status order bisa tertulis `completed`, `COMPLETED`, atau `" Completed "` dengan spasi. Staging yang merapikannya:
 
 ```sql
--- demo/sql/01_staging.sql
 CREATE OR REPLACE VIEW staging.stg_orders AS
 SELECT
     CAST(order_id AS INTEGER)      AS order_id,
     CAST(customer_id AS INTEGER)   AS customer_id,
     CAST(order_ts AS TIMESTAMP)    AS order_ts,
-    LOWER(TRIM(status))            AS status      -- ' Completed ' -> 'completed'
+    LOWER(TRIM(status))            AS status
 FROM raw.orders
 WHERE order_id IS NOT NULL;
 ```
 
-### 1.5 Incremental Load: Jangan Proses Ulang Semua Data Setiap Hari
+Untuk kota, awalnya saya memakai `INITCAP(city)` seperti di Snowflake. Ternyata DuckDB tidak punya fungsi itu, jadi saya membuat macro sendiri di `01_staging.sql`. Hal kecil seperti ini sering muncul ketika memindahkan SQL antar-platform.
 
-Kalau tabel fakta punya 2 miliar baris dan setiap hari hanya bertambah 3 juta, memproses ulang semuanya setiap malam adalah pemborosan. Solusinya adalah **incremental load**: hanya proses baris yang baru atau berubah sejak run terakhir.
+### Incremental load
 
-Ada dua pola yang paling umum:
-
-**a) Append baris baru** (cocok untuk data event yang tidak pernah berubah):
+Setelah tabel fakta besar, memprosesnya ulang dari nol setiap hari jadi boros. Incremental load hanya memproses baris yang baru. Di demo, saya hanya memasukkan order line yang belum ada di tabel fakta:
 
 ```sql
--- demo/sql/03_fact_sales.sql (disederhanakan)
 INSERT INTO core.fact_sales (...)
 SELECT ...
 FROM staging.stg_orders o
 JOIN staging.stg_order_items i ON i.order_id = o.order_id
-WHERE NOT EXISTS (                      -- lewati yang sudah dimuat
+WHERE NOT EXISTS (
     SELECT 1 FROM core.fact_sales f
     WHERE f.order_id = o.order_id AND f.line_number = i.line_number
 );
 ```
 
-**b) Upsert dengan `MERGE`** (cocok jika baris lama bisa berubah, misalnya status order). Sintaks ini didukung BigQuery, Snowflake, Redshift, dan Synapse:
+Kalau baris lama bisa berubah (misalnya status order berganti dari `shipped` ke `completed`), yang dipakai adalah `MERGE`. Sintaks ini tersedia di BigQuery, Snowflake, Redshift, dan Synapse:
 
 ```sql
 MERGE INTO core.fact_orders AS t
 USING (
     SELECT * FROM staging.stg_orders
-    WHERE updated_at > (SELECT MAX(updated_at) FROM core.fact_orders)  -- watermark
+    WHERE updated_at > (SELECT MAX(updated_at) FROM core.fact_orders)
 ) AS s
 ON t.order_id = s.order_id
 WHEN MATCHED THEN UPDATE SET status = s.status, updated_at = s.updated_at
@@ -223,10 +152,9 @@ WHEN NOT MATCHED THEN INSERT (order_id, status, updated_at)
                       VALUES (s.order_id, s.status, s.updated_at);
 ```
 
-Di dbt, pola yang sama ditulis lebih ringkas dengan materialization `incremental`, `unique_key`, dan macro `is_incremental()`:
+Di dbt, hal yang sama ditulis dengan `materialized='incremental'` dan macro `is_incremental()`:
 
 ```sql
--- models/core/fact_orders.sql (dbt)
 {{ config(materialized='incremental', unique_key='order_id') }}
 
 select order_id, customer_id, status, updated_at
@@ -236,23 +164,15 @@ from {{ ref('stg_orders') }}
 {% endif %}
 ```
 
-> [!WARNING]
-> Incremental model bersifat *stateful*, jadi paling mudah merusak **idempotency** (menjalankan ulang harus memberi hasil yang sama). Hal yang perlu diwaspadai: data yang datang terlambat (*late-arriving data*), duplikat di sumber, dan zona waktu pada kolom watermark. Trik umum: beri jendela mundur, misalnya `>= max(updated_at) - interval 3 day`, lalu andalkan `unique_key` untuk deduplikasi.
+Dokumentasi dbt mengingatkan bahwa model incremental paling mudah merusak idempotency, yaitu sifat bahwa menjalankan ulang pipeline harus memberi hasil yang sama. Penyebab yang sering muncul adalah data yang datang terlambat dan duplikat dari sumber. Cara yang umum dipakai adalah memberi jendela mundur beberapa hari pada filter, lalu mengandalkan `unique_key` untuk membuang duplikat.
 
 ---
 
-## Bagian 2 — Physical Design & Implementasi Data Warehouse
+## 3. Physical design dan implementasi
 
-### 2.1 Logical vs Physical Design: Analogi Rumah
+Desain logis menentukan tabel apa saja yang ada dan bagaimana hubungannya. Desain fisik menentukan cara tabel itu disimpan: tipe data, partisi, urutan data, sebaran data di antara node, dan apakah tabel disimpan sebagai view atau table. Dua warehouse dengan star schema yang sama bisa berbeda jauh kecepatan dan biayanya karena keputusan fisik ini.
 
-- **Desain logis** = denah rumah. Ada ruang tamu, dua kamar, dapur, dan hubungan antarruangan. Di data warehouse: tabel fakta apa, dimensi apa, grain-nya apa, relasinya bagaimana.
-- **Desain fisik** = spesifikasi bangunan. Pondasinya apa, pipa lewat mana, bahan lantainya apa. Di data warehouse: tipe data, partisi, clustering, distribusi antar-node, indeks, apakah disimpan sebagai *table*, *view*, atau *materialized view*.
-
-Dua rumah dengan denah yang sama bisa punya biaya perawatan sangat berbeda. Begitu juga dua warehouse dengan star schema identik: yang satu query-nya 2 detik dan murah, yang lain 2 menit dan tagihannya membengkak.
-
-### 2.2 Fondasi Logis: Star Schema TokoKita
-
-Sebelum bicara fisik, kita butuh model logis yang jelas. Berikut star schema yang saya implementasikan di demo:
+### Star schema di demo
 
 ```mermaid
 erDiagram
@@ -266,25 +186,24 @@ erDiagram
         int date_key FK
         int customer_sk FK
         int product_sk FK
-        string order_status "degenerate dimension"
+        string order_status
         int quantity
         decimal gross_amount
         decimal discount
         decimal net_amount
     }
     DIM_DATE {
-        int date_key PK "YYYYMMDD"
+        int date_key PK
         date full_date
         int year
-        int quarter
         int month
         bool is_weekend
     }
     DIM_CUSTOMER {
-        int customer_sk PK "surrogate key"
-        int customer_id "natural key"
-        string city "SCD Type 2"
-        string segment "SCD Type 2"
+        int customer_sk PK
+        int customer_id
+        string city
+        string segment
         timestamp valid_from
         timestamp valid_to
         bool is_current
@@ -298,45 +217,32 @@ erDiagram
     }
 ```
 
-Tiga keputusan desain yang paling penting:
+Grain `fact_sales` adalah satu item dalam satu order. Grain ini saya tentukan sebelum menulis kolom apa pun, karena dari situlah ketahuan pertanyaan apa yang bisa dijawab. Kalau grain-nya per hari, kita tidak bisa lagi melihat penjualan per produk.
 
-1. **Grain**: satu baris `fact_sales` = **satu item dalam satu order**. Grain harus diputuskan pertama kali, karena menentukan pertanyaan apa yang bisa dijawab. Grain yang terlalu kasar (misalnya per hari) membuat kita tidak bisa menganalisis per produk.
-2. **Surrogate key** (`customer_sk`), bukan natural key (`customer_id`). Ini yang memungkinkan satu pelanggan punya lebih dari satu versi riwayat.
-3. **Measure yang additive**: `net_amount` disimpan sebagai angka yang bisa dijumlahkan di dimensi apa pun. Rasio seperti *average order value* sebaiknya dihitung saat query, bukan disimpan.
+Dimensi customer memakai surrogate key (`customer_sk`), bukan `customer_id` dari aplikasi. Alasannya baru jelas di bagian SCD berikut.
 
-### 2.3 Menyimpan Riwayat: Slowly Changing Dimension (SCD)
+### Menyimpan riwayat dengan SCD
 
-Ingat masalah "pelanggan pindah kota" di awal? Ini cara menyelesaikannya:
+Slowly Changing Dimension adalah cara menangani atribut dimensi yang berubah dari waktu ke waktu.
 
-| Tipe | Perilaku | Kapan dipakai |
+| Tipe | Perilaku | Contoh di demo |
 |---|---|---|
-| **SCD Type 0** | Tidak pernah berubah | Tanggal lahir, tanggal registrasi |
-| **SCD Type 1** | Timpa nilai lama | Koreksi typo, atribut yang riwayatnya tidak penting (`dim_product` di demo) |
-| **SCD Type 2** | Buat baris versi baru, tutup versi lama | Atribut yang memengaruhi analisis historis: kota, segmen, region sales (`dim_customer` di demo) |
-| **SCD Type 3** | Simpan nilai sebelumnya di kolom tambahan (`previous_city`) | Hanya butuh "sebelum vs sesudah" satu kali perubahan |
+| Type 1 | Nilai lama ditimpa | `dim_product`: kalau nama produk diperbaiki, yang lama tidak disimpan |
+| Type 2 | Baris lama ditutup, baris versi baru ditambahkan | `dim_customer`: kota dan segmen |
+| Type 3 | Nilai sebelumnya disimpan di kolom lain | Tidak dipakai |
 
-Implementasi SCD Type 2 di demo dilakukan dalam dua langkah:
+Type 2 di demo dikerjakan dalam dua langkah. Pertama, versi lama yang kota atau segmennya berubah ditutup:
 
 ```sql
--- demo/sql/02_dimensions.sql
--- Langkah 1: tutup versi lama yang atributnya berubah
 UPDATE core.dim_customer AS d
 SET valid_to = s.updated_at, is_current = FALSE
 FROM staging.stg_customers AS s
 WHERE d.customer_id = s.customer_id
   AND d.is_current
   AND (d.city IS DISTINCT FROM s.city OR d.segment IS DISTINCT FROM s.segment);
-
--- Langkah 2: sisipkan versi baru untuk pelanggan baru & yang barusan ditutup
-INSERT INTO core.dim_customer
-SELECT nextval('core.seq_customer_sk'), s.customer_id, s.customer_name, s.city, s.segment,
-       ..., TIMESTAMP '9999-12-31', TRUE
-FROM staging.stg_customers s
-WHERE NOT EXISTS (SELECT 1 FROM core.dim_customer d
-                  WHERE d.customer_id = s.customer_id AND d.is_current);
 ```
 
-Lalu saat memuat fakta, kita melakukan **point-in-time join**: pilih versi pelanggan yang berlaku *saat order terjadi*.
+Kedua, versi baru dimasukkan untuk customer yang belum punya baris aktif. Lalu saat mengisi tabel fakta, join ke dimensi customer harus mempertimbangkan tanggal order:
 
 ```sql
 JOIN core.dim_customer c
@@ -345,164 +251,81 @@ JOIN core.dim_customer c
   AND o.order_ts <  c.valid_to
 ```
 
-Hasilnya di demo (pelanggan #3 pindah dari Surabaya ke Bali pada 1 Maret 2025):
+Di batch kedua demo, pelanggan nomor 3 pindah dari Surabaya ke Bali per 1 Maret 2025. Isi tabelnya setelah pipeline dijalankan:
 
 ```text
---- SCD Type 2: riwayat pelanggan #3 ---
-customer_sk | customer_id | city     | valid_from          | valid_to            | is_current
-          3 |           3 | Surabaya | 1900-01-01 00:00:00 | 2025-03-01 00:00:00 | false
-         51 |           3 | Bali     | 2025-03-01 00:00:00 | 9999-12-31 00:00:00 | true
+customer_sk | customer_id | city     | valid_from | valid_to   | is_current
+          3 |           3 | Surabaya | 1900-01-01 | 2025-03-01 | false
+         51 |           3 | Bali     | 2025-03-01 | 9999-12-31 | true
 
---- Point-in-time: penjualan pelanggan #3 dicatat di kota yang benar ---
 bulan   | city     | lines | revenue
 2025-01 | Surabaya |     4 |  6510000.00
 2025-02 | Surabaya |    13 | 13160000.00
 2025-03 | Bali     |     1 |   680000.00
 ```
 
-Penjualan Januari–Februari **tetap tercatat di Surabaya**. Tanpa SCD Type 2, seluruh riwayat itu akan "pindah" ke Bali, dan laporan revenue per kota bulan lalu akan berubah diam-diam. Ini jenis bug yang sangat sulit dilacak.
+Penjualan Januari dan Februari tetap tercatat di Surabaya. Kalau syarat tanggal di join tadi dihapus, setiap baris fakta milik pelanggan ini akan muncul dua kali karena cocok dengan dua versi customer. Kesalahan seperti ini tidak memunculkan error, hanya angka yang membengkak. Karena itu saya menambahkan test khusus untuk menangkapnya (dibahas di bawah).
 
-### 2.4 Keputusan Fisik yang Paling Berpengaruh
+### Keputusan fisik
 
-Inilah inti physical design. Saya merangkumnya menjadi enam keputusan.
-
-#### ① Partitioning: membagi tabel agar query bisa "melompati" data
-
-Tabel dibagi menjadi segmen berdasarkan satu kolom, hampir selalu kolom **tanggal**. Ketika query memfilter kolom tersebut, engine hanya membaca partisi yang relevan (*partition pruning*).
-
-```mermaid
-flowchart LR
-    Q["SELECT SUM(net_amount)<br/>WHERE order_date = '2025-03-15'"] --> P15
-    subgraph T["fact_sales — dipartisi per hari"]
-        P13["2025-03-13<br/>⛔ dilewati"]
-        P14["2025-03-14<br/>⛔ dilewati"]
-        P15["2025-03-15<br/>✅ dibaca"]
-        P16["2025-03-16<br/>⛔ dilewati"]
-    end
-```
-
-Di BigQuery, yang biaya on-demand-nya dihitung dari jumlah data yang dipindai, ini langsung berdampak ke tagihan:
+**Partitioning.** Tabel dibagi berdasarkan satu kolom, biasanya tanggal. Kalau query memfilter kolom itu, engine hanya membaca partisi yang cocok. Di BigQuery mode on-demand, biaya dihitung dari data yang dipindai, jadi partisi langsung memengaruhi tagihan.
 
 ```sql
 -- BigQuery
-CREATE TABLE tokokita.fact_sales
-(
+CREATE TABLE tokokita.fact_sales (
   order_id INT64, line_number INT64, order_date DATE,
   customer_sk INT64, product_sk INT64, net_amount NUMERIC
 )
-PARTITION BY order_date                    -- pruning berdasarkan tanggal
-CLUSTER BY customer_sk, product_sk         -- urutkan blok di dalam partisi
-OPTIONS (require_partition_filter = TRUE); -- tolak query tanpa filter tanggal
+PARTITION BY order_date
+CLUSTER BY customer_sk, product_sk
+OPTIONS (require_partition_filter = TRUE);
 ```
 
-> [!TIP]
-> `require_partition_filter = TRUE` adalah "pagar pengaman" yang sangat berguna: query yang lupa menulis filter tanggal akan ditolak, bukan diam-diam memindai seluruh tabel dan menghabiskan anggaran.
+Opsi `require_partition_filter` membuat BigQuery menolak query yang tidak memfilter tanggal. Saya merasa ini berguna untuk mencegah seseorang tanpa sengaja memindai seluruh riwayat. Partisi tidak perlu untuk tabel kecil seperti dimensi, dan partisi per jam untuk data yang sedikit justru menambah beban metadata.
 
-**Kapan TIDAK perlu partisi?** Tabel kecil (misalnya dimensi berisi ribuan baris), atau ketika partisinya jadi terlalu banyak dan terlalu kecil. Partisi per jam untuk data yang sedikit justru menambah overhead metadata.
+**Clustering dan sort key.** Di dalam tiap partisi, data diurutkan berdasarkan kolom yang sering difilter atau di-join. Engine menyimpan nilai minimum dan maksimum tiap blok, sehingga blok yang pasti tidak relevan bisa dilewati. Di BigQuery urutan kolom clustering berpengaruh, dan maksimal empat kolom. Snowflake sudah membagi data ke micro-partition secara otomatis. Menurut dokumentasinya, clustering key manual baru disarankan untuk tabel yang sangat besar (ukuran terabyte), karena proses reclustering juga memakan biaya. Di Redshift padanannya adalah `SORTKEY`.
 
-#### ② Clustering / Sort Key: mengurutkan data di dalam partisi
+**Distribution.** Ini berlaku di warehouse MPP seperti Redshift dan Synapse, yang datanya disebar ke banyak node. Kalau dua tabel yang di-join berada di node berbeda, data harus dipindah lewat jaringan saat query berjalan.
 
-Jika partisi itu "laci per tanggal", clustering adalah **mengurutkan isi laci** berdasarkan kolom yang sering difilter atau di-join. Engine menyimpan nilai min/max setiap blok, sehingga blok yang pasti tidak berisi data yang dicari bisa dilewati.
-
-| Platform | Istilah | Catatan |
+| Redshift | Cara kerja | Cocok untuk |
 |---|---|---|
-| BigQuery | `CLUSTER BY` (maks. 4 kolom) | Urutan kolom penting: filter harus dimulai dari kolom pertama |
-| Snowflake | Micro-partition otomatis + `CLUSTER BY` opsional | Clustering key manual hanya disarankan untuk tabel sangat besar (multi-TB), karena reclustering memakan biaya |
-| Redshift | `SORTKEY` (compound / interleaved) | Kolom tanggal hampir selalu kandidat pertama |
-| Databricks | Z-order / liquid clustering | Konsep serupa di atas file Delta/Parquet |
-
-Tips memilih kolom: mulai dari kolom yang paling sering muncul di `WHERE` dan `JOIN`, dengan kardinalitas menengah-tinggi (misalnya `customer_sk`, bukan `is_weekend`).
-
-#### ③ Distribution: di node mana sebuah baris disimpan? (warehouse MPP)
-
-Pada Redshift dan Synapse dedicated pool, data disebar ke banyak node. Kalau dua tabel yang di-join berada di node berbeda, data harus dipindahkan lewat jaringan (*shuffle/redistribution*), dan ini mahal.
-
-| Distribution style (Redshift) | Cara kerja | Gunakan untuk |
-|---|---|---|
-| `KEY` | Baris dengan nilai kolom yang sama ditaruh di slice yang sama | Tabel fakta besar + dimensi besar yang sering di-join pada kolom itu |
-| `ALL` | Salinan penuh tabel ada di setiap node | Dimensi kecil yang jarang berubah |
-| `EVEN` | Round-robin, rata ke semua slice | Tabel yang tidak ikut join, atau tidak ada pilihan KEY yang jelas |
-| `AUTO` (default) | Redshift memilih & mengubah otomatis sesuai ukuran tabel | Titik awal yang aman |
+| `KEY` | Baris dengan nilai kolom yang sama disimpan di slice yang sama | Fakta dan dimensi besar yang sering di-join lewat kolom itu |
+| `ALL` | Salinan penuh tabel di setiap node | Dimensi kecil yang jarang berubah |
+| `EVEN` | Disebar merata secara round-robin | Tabel yang tidak ikut join |
+| `AUTO` | Redshift memilih sendiri sesuai ukuran tabel | Default |
 
 ```sql
 -- Redshift
 CREATE TABLE fact_sales (
     order_id     BIGINT,
-    order_date   DATE      SORTKEY,
-    customer_sk  BIGINT    DISTKEY,     -- co-locate dengan dim_customer
+    order_date   DATE SORTKEY,
+    customer_sk  BIGINT DISTKEY,
     product_sk   BIGINT,
-    net_amount   DECIMAL(14,2) ENCODE az64
+    net_amount   DECIMAL(14,2)
 );
-
-CREATE TABLE dim_customer (
-    customer_sk  BIGINT DISTKEY,         -- join key yang sama → tanpa shuffle
-    city         VARCHAR(64)
-);
-
-CREATE TABLE dim_date (...) DISTSTYLE ALL;   -- kecil, disalin ke semua node
+CREATE TABLE dim_customer (customer_sk BIGINT DISTKEY, city VARCHAR(64));
+CREATE TABLE dim_date (date_key INT, full_date DATE) DISTSTYLE ALL;
 ```
 
-> [!NOTE]
-> BigQuery dan Snowflake tidak meminta kita memilih distribusi; engine-nya yang mengatur. Tetap penting memahami konsepnya, karena *data skew* (satu nilai key mendominasi, misalnya `customer_id = 0` untuk guest checkout) tetap bisa membuat satu worker bekerja jauh lebih berat daripada yang lain.
+BigQuery dan Snowflake tidak meminta kita memilih distribusi. Meski begitu, data skew tetap bisa terjadi. Contohnya kalau semua transaksi guest memakai `customer_id = 0`: satu worker akan menanggung beban jauh lebih besar daripada yang lain.
 
-#### ④ Tipe data & kompresi
+**Tipe data.** Uang disimpan sebagai `DECIMAL`, bukan `FLOAT`, supaya tidak ada selisih pembulatan. Tanggal disimpan sebagai `DATE` atau `TIMESTAMP` karena partisi membutuhkannya. Key berupa integer lebih ringan untuk join daripada string. Pengecualiannya di layer raw: di sana saya justru memakai `VARCHAR` untuk semua kolom, supaya perubahan format di sumber tidak menggagalkan proses load.
 
-Di penyimpanan kolumnar, tipe data yang tepat langsung berarti data yang lebih kecil, kompresi lebih baik, dan scan lebih cepat.
+**Constraint.** Di Snowflake, BigQuery, dan Redshift, `PRIMARY KEY` dan `FOREIGN KEY` sebagian besar hanya informasi untuk optimizer dan tidak dicek saat data dimasukkan. Jadi duplikat atau foreign key yatim tidak akan ditolak oleh database. Pengecekannya harus kita buat sendiri.
 
-- Simpan uang sebagai `DECIMAL/NUMERIC`, **bukan** `FLOAT` (hindari error pembulatan seperti 0.1 + 0.2 ≠ 0.3).
-- Simpan tanggal sebagai `DATE`/`TIMESTAMP`, bukan string. Partisi dan fungsi tanggal butuh ini.
-- Surrogate key berupa integer jauh lebih efisien untuk join daripada string panjang atau UUID.
-- Di layer raw, `VARCHAR`/`STRING` untuk semua kolom justru disarankan (seperti di demo), supaya perubahan skema dari sumber tidak menggagalkan proses load. Konversi tipe dilakukan di staging.
+**Materialisasi.** Di demo, staging berbentuk view karena ringan dan selalu mengikuti data terbaru. Fakta dan dimensi berbentuk table, dan fakta diisi secara incremental. Mart juga berbentuk table karena dibaca berulang kali oleh dashboard. Materialized view bisa jadi pilihan untuk agregasi yang sering diakses, dengan catatan tidak semua jenis SQL didukung.
 
-#### ⑤ Indeks dan constraint
+### Supaya bisa jalan tiap hari
 
-Warehouse kolumnar umumnya **tidak mengandalkan indeks B-tree** seperti database OLTP; perannya digantikan oleh partisi, clustering, dan metadata min/max. Bahkan constraint `PRIMARY KEY`/`FOREIGN KEY` di banyak cloud DWH (Snowflake, BigQuery, Redshift) hanya **informasional** dan tidak dipaksakan. Konsekuensinya: **kualitas data harus dijaga oleh test di pipeline** (lihat 2.5), bukan oleh database.
+Model yang bagus tetap perlu dijalankan secara rutin dan diawasi. Dari materi kuliah dan pengalaman membuat demo, ada beberapa hal yang menurut saya wajib:
 
-#### ⑥ Materialisasi: view, table, atau materialized view?
+- Environment `dev` dan `prod` dipisah, paling tidak berupa schema yang berbeda.
+- Semua SQL disimpan di Git dan dijalankan sesuai urutan dependensi. Di demo, `run_pipeline.py` menjalankan file `01` sampai `04` secara berurutan. dbt melakukan hal yang sama secara otomatis.
+- Ada test setelah setiap run.
+- Ada penjadwal (Airflow, Dagster, atau scheduler bawaan platform) yang bisa mengirim notifikasi kalau ada langkah yang gagal.
+- Hak akses dibatasi per role, dan kolom pribadi seperti email di-mask.
 
-| Bentuk | Disimpan? | Kelebihan | Kekurangan | Gunakan untuk |
-|---|---|---|---|---|
-| **View** | Tidak (query disimpan) | Selalu up-to-date, tanpa storage | Dihitung ulang setiap kali dibaca | Layer staging, transformasi ringan |
-| **Table** | Ya | Cepat dibaca | Harus di-refresh oleh pipeline | Fakta, dimensi, mart yang sering dibaca |
-| **Incremental table** | Ya | Refresh murah untuk tabel besar | Logika lebih kompleks | Fakta bervolume besar |
-| **Materialized view** | Ya, dikelola engine | Refresh otomatis/inkremental oleh engine | Batasan SQL yang didukung, biaya maintenance | Agregasi yang sering diakses dashboard |
-
-Di demo, staging berupa **view**, core berupa **table** (fakta dimuat **incremental**), dan mart berupa **table** karena dibaca berulang kali oleh dashboard.
-
-### 2.5 Implementasi: Dari Desain ke Sistem yang Berjalan
-
-Desain yang bagus belum berarti apa-apa kalau tidak bisa dijalankan dengan andal setiap hari. Berikut komponen implementasi yang menurut saya wajib ada:
-
-```mermaid
-flowchart LR
-    A["1. Environment<br/>dev / staging / prod"] --> B["2. Ingestion<br/>EL tool atau script"]
-    B --> C["3. Transformasi<br/>SQL / dbt"]
-    C --> D["4. Testing<br/>data quality"]
-    D --> E["5. Orkestrasi<br/>Airflow / Dagster / scheduler"]
-    E --> F["6. Keamanan & Governance<br/>RBAC, masking, lineage"]
-    F --> G["7. Monitoring<br/>biaya, freshness, kegagalan"]
-```
-
-**1. Pisahkan environment.** Jangan pernah mengembangkan model langsung di production. Minimal punya `dev` dan `prod` (bisa berupa schema atau project/database terpisah).
-
-**2. Ingestion yang dapat diulang.** Setiap baris di raw diberi `_loaded_at` sehingga bisa dilacak kapan masuk.
-
-**3. Transformasi sebagai kode.** Semua SQL disimpan di Git, di-review lewat pull request, dan dijalankan berurutan sesuai dependensi. Di demo, `run_pipeline.py` menjalankan file `01_` → `04_` secara berurutan (konsep yang sama dengan `dbt run`).
-
-**4. Data quality test.** Ini bagian yang paling sering dilewati mahasiswa (termasuk saya dulu). Di demo ada 8 test yang dijalankan otomatis setelah setiap load:
-
-```text
-  PASS       fact_sales_grain_unique                 # tidak ada duplikat grain
-  PASS       fact_sales_fk_customer                  # semua FK punya pasangan
-  PASS       fact_sales_fk_product
-  PASS       fact_sales_fk_date
-  PASS       dim_customer_one_current_row            # tiap pelanggan tepat 1 versi aktif
-  PASS       dim_customer_no_overlapping_versions    # periode SCD2 tidak tumpang tindih
-  PASS       net_amount_not_negative
-  PASS       mart_reconciles_with_core               # total mart = total fakta
-```
-
-Polanya sederhana: setiap test adalah query yang **mengembalikan jumlah baris yang melanggar aturan**. Lolos = 0.
+Test di demo saya tulis sebagai query yang mengembalikan jumlah baris yang melanggar aturan. Kalau hasilnya 0, test lolos.
 
 ```sql
 -- name: dim_customer_one_current_row
@@ -512,7 +335,9 @@ SELECT COUNT(*) FROM (
 );
 ```
 
-**5. Orkestrasi.** Pipeline harus berjalan terjadwal, dengan retry dan alert ketika gagal. Contoh DAG Airflow sederhana:
+Ada delapan test: keunikan grain fakta, tiga foreign key, satu baris aktif per customer, tidak ada periode SCD yang tumpang tindih, `net_amount` tidak negatif, dan total revenue di mart sama dengan total di tabel fakta. Test terakhir ini yang paling sering menangkap join yang salah.
+
+Contoh DAG Airflow untuk menjalankan semuanya setiap jam 2 pagi:
 
 ```python
 from airflow import DAG
@@ -527,121 +352,60 @@ with DAG("tokokita_daily", start_date=datetime(2025, 1, 1),
     ingest >> transform >> test
 ```
 
-**6. Keamanan.** Prinsip *least privilege* melalui role: analyst sales hanya bisa membaca `mart_sales`, bukan `raw`. Kolom sensitif (email, nomor HP) di-mask untuk role yang tidak berhak.
-
-**7. Monitoring biaya.** Di cloud, query yang buruk bukan hanya lambat; query itu juga **mahal**. Pasang budget alert, batasi ukuran compute per tim, dan aktifkan auto-suspend.
-
-### 2.6 Checklist Physical Design
-
-Sebelum sebuah tabel masuk production, saya biasanya memeriksa daftar ini:
-
-- [ ] Grain tabel sudah tertulis jelas di dokumentasi
-- [ ] Tabel fakta besar dipartisi berdasarkan kolom tanggal yang paling sering difilter
-- [ ] Kolom clustering/sort key dipilih berdasarkan pola `WHERE`/`JOIN` nyata, bukan tebakan
-- [ ] (MPP) Fakta & dimensi besar memakai distribution key yang sama dengan kolom join
-- [ ] Uang memakai `DECIMAL`, tanggal memakai `DATE/TIMESTAMP`, key memakai integer
-- [ ] Ada test untuk keunikan grain, foreign key, dan not-null
-- [ ] Ada strategi incremental + cara melakukan *full refresh* jika diperlukan
-- [ ] Hak akses mengikuti least privilege; kolom PII di-mask
-
 ---
 
-## Bagian 3 — Data Mart Development
+## 4. Data mart
 
-### 3.1 Apa Itu Data Mart, dan Kenapa Tidak Langsung Pakai Warehouse Saja?
+Data mart adalah bagian dari warehouse yang disiapkan untuk satu tim atau satu kebutuhan, misalnya sales, marketing, atau finance. Tim marketing tidak perlu mengenal semua tabel di `core`. Mereka cukup membuka satu tabel yang kolomnya sudah sesuai kebutuhan mereka, dan hak aksesnya bisa diatur per mart.
 
-Kalau data warehouse adalah **gudang pusat** sebuah supermarket, data mart adalah **rak-rak etalase** di tiap lorong: isinya sudah dipilih, dikelompokkan, dan disusun supaya pembeli tertentu cepat menemukan yang mereka cari.
-
-Data mart = **subset data warehouse yang berfokus pada satu subjek, departemen, atau use case** (sales, marketing, finance, supply chain).
-
-Kenapa perlu?
-
-- **Kesederhanaan.** Tim marketing tidak perlu memahami 200 tabel di core. Mereka cukup melihat `mart_marketing.customer_rfm`.
-- **Performa.** Data sudah di-join dan diagregasi sesuai kebutuhan, jadi dashboard tidak perlu melakukan join berat setiap kali dibuka.
-- **Keamanan.** Hak akses bisa diberikan per mart. Tim sales tidak perlu melihat data gaji di mart HR.
-- **Kepemilikan.** Setiap mart punya "pemilik" bisnis yang jelas dan definisi metrik yang disepakati.
-
-### 3.2 Tiga Pendekatan: Dependent, Independent, Hybrid
+### Dependent atau independent
 
 ```mermaid
-flowchart TB
-    subgraph Dep["✅ Dependent data mart — top-down / Inmon-style"]
-        S1[(Sumber)] --> EDW[(Enterprise DW)]
-        EDW --> M1[Mart Sales]
-        EDW --> M2[Mart Marketing]
-        EDW --> M3[Mart Finance]
+flowchart LR
+    subgraph Dependent
+        S1[(Sumber)] --> W[(Warehouse inti)]
+        W --> M1[Mart Sales]
+        W --> M2[Mart Marketing]
     end
-```
-
-```mermaid
-flowchart TB
-    subgraph Indep["⚠️ Independent data mart — langsung dari sumber"]
+    subgraph Independent
         S2[(Sumber A)] --> N1[Mart Sales]
         S3[(Sumber B)] --> N2[Mart Marketing]
         S2 --> N2
     end
 ```
 
-| Pendekatan | Cara kerja | Kelebihan | Kekurangan |
-|---|---|---|---|
-| **Dependent** | Mart dibangun dari warehouse pusat | Satu sumber kebenaran; angka konsisten antartim | Butuh warehouse pusat dulu; awal proyek lebih lama |
-| **Independent** | Mart dibangun langsung dari sumber, berdiri sendiri | Cepat jadi, cocok untuk proof-of-concept | Rawan **silo**: "revenue" versi Sales ≠ versi Finance |
-| **Hybrid** | Sebagian dari warehouse, sebagian dari sumber tambahan | Fleksibel | Perlu governance yang disiplin |
+Dependent data mart diambil dari warehouse inti. Independent data mart dibangun langsung dari sumber. Independent lebih cepat jadi, tapi setiap mart punya logika sendiri. Akibatnya, definisi "revenue" di mart Sales bisa berbeda dengan di mart Finance, dan rapat berujung pada perdebatan soal angka mana yang benar. Ada juga pendekatan hybrid yang mencampur keduanya.
 
-Perdebatan klasik di dunia data warehouse adalah **Inmon vs Kimball**:
+Di kelas, perbedaan ini dibahas lewat dua tokoh. Inmon menyarankan membangun enterprise warehouse yang ternormalisasi lebih dulu, lalu menurunkan mart dari sana. Kimball menyarankan membangun mart dimensional per proses bisnis satu per satu, dengan syarat semuanya memakai dimensi yang sama (conformed dimension). Kumpulan mart itu terhubung lewat apa yang ia sebut bus architecture. Demo saya lebih dekat ke Kimball: `core` berisi conformed dimension, dan kedua mart diturunkan dari sana.
 
-- **Bill Inmon (top-down):** bangun Enterprise Data Warehouse ternormalisasi (3NF) dulu, lalu turunkan data mart dimensional dari sana.
-- **Ralph Kimball (bottom-up):** bangun data mart dimensional satu per satu per proses bisnis, tetapi semuanya **wajib memakai dimensi yang sama (conformed dimensions)**, sehingga kumpulan mart itu membentuk warehouse yang terintegrasi melalui **bus architecture**.
+### Bus matrix
 
-Dalam praktik cloud modern, yang paling sering saya lihat adalah perpaduan: layer core dimodelkan secara dimensional dengan conformed dimensions (ala Kimball), lalu mart berupa tabel/view turunan per tim (dependent). Pendekatan inilah yang dipakai demo TokoKita.
+Alat perencanaan dari Kimball ini berupa tabel. Barisnya proses bisnis, kolomnya dimensi. Saya mencoba membuatnya untuk TokoKita:
 
-### 3.3 Alat Perencanaan: Enterprise Bus Matrix
-
-Bus matrix adalah tabel sederhana yang sangat ampuh: **baris = proses bisnis, kolom = dimensi**. Tanda ✔ berarti proses tersebut memakai dimensi itu. Matriks ini memaksa kita menyepakati definisi dimensi bersama *sebelum* membangun mart.
-
-| Proses Bisnis ↓ / Dimensi → | Date | Customer | Product | Store/City | Promotion | Channel |
+| Proses bisnis | Date | Customer | Product | City | Promotion | Channel |
 |---|:-:|:-:|:-:|:-:|:-:|:-:|
-| **Penjualan** (mart_sales) | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ |
-| **Profil pelanggan** (mart_marketing) | ✔ | ✔ | | ✔ | ✔ | ✔ |
-| **Retur barang** | ✔ | ✔ | ✔ | ✔ | | |
-| **Inventori harian** | ✔ | | ✔ | ✔ | | |
-| **Kampanye iklan** | ✔ | | ✔ | | ✔ | ✔ |
+| Penjualan | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ |
+| Profil pelanggan | ✔ | ✔ | | ✔ | ✔ | ✔ |
+| Retur | ✔ | ✔ | ✔ | ✔ | | |
+| Inventori harian | ✔ | | ✔ | ✔ | | |
+| Kampanye iklan | ✔ | | ✔ | | ✔ | ✔ |
 
-Cara membacanya: karena `Date`, `Customer`, dan `Product` dipakai hampir semua proses, ketiganya **harus** dibangun sebagai conformed dimension terlebih dahulu. Kalau mart Retur memakai definisi "Product" yang berbeda dari mart Penjualan, kita tidak akan pernah bisa menghitung *return rate per kategori* dengan benar.
+Dari tabel ini terlihat bahwa Date, Customer, dan Product dipakai hampir di semua proses. Ketiganya perlu disepakati definisinya sebelum mart mana pun dibuat. Kalau mart Retur punya versi "Product" sendiri, return rate per kategori tidak bisa dihitung dengan benar.
 
-### 3.4 Langkah-Langkah Membangun Data Mart
+### Langkah membuat mart
 
-Ini proses yang saya ikuti, dan menurut saya bisa dipakai untuk proyek nyata:
+Urutan yang saya pakai: tanya dulu ke pengguna keputusan apa yang mau mereka ambil, tentukan KPI-nya, tentukan grain mart, pilih fakta dan dimensi dari `core`, bangun tabelnya, cocokkan angkanya dengan `core`, lalu beri akses.
 
-```mermaid
-flowchart LR
-    A["1. Wawancara<br/>stakeholder"] --> B["2. Tentukan<br/>pertanyaan & KPI"]
-    B --> C["3. Tetapkan<br/>grain"]
-    C --> D["4. Pilih fakta &<br/>conformed dims"]
-    D --> E["5. Bangun &<br/>materialisasi"]
-    E --> F["6. Test &<br/>rekonsiliasi"]
-    F --> G["7. Serve & beri<br/>akses"]
-    G -->|feedback| B
-```
+Untuk TokoKita saya mengandaikan dua tim. Tim sales ingin tahu kategori dan kota mana yang penjualannya naik. Tim marketing ingin tahu pelanggan mana yang layak masuk program loyalitas.
 
-**Langkah 1–2: Mulai dari pertanyaan, bukan dari data.** Kesalahan paling umum adalah membangun mart berisi "semua kolom yang tersedia". Mulailah dengan bertanya: keputusan apa yang mau diambil dengan data ini?
-
-| Tim | Pertanyaan bisnis | KPI |
-|---|---|---|
-| Sales | Kategori & kota mana yang tumbuh paling cepat? | Revenue, jumlah order, AOV (*average order value*) |
-| Marketing | Pelanggan mana yang layak diberi program loyalitas? | Recency, Frequency, Monetary (RFM) |
-
-**Langkah 3: Tetapkan grain mart.** Mart sales di demo memakai grain **per hari × kategori × kota**. Cukup detail untuk dashboard tren, tapi jauh lebih kecil dari fakta per order line.
-
-**Langkah 4–5: Bangun dari core.** Perhatikan bahwa mart hanya membaca dari `core.*`, tidak pernah dari `raw` atau `staging`:
+Mart sales memakai grain per hari, per kategori, per kota:
 
 ```sql
--- demo/sql/04_data_marts.sql
 CREATE OR REPLACE TABLE mart_sales.daily_sales_by_category AS
 SELECT
     d.full_date, d.year, d.month,
     p.category,
-    c.city,                                   -- kota SAAT transaksi (SCD2)
+    c.city,
     COUNT(DISTINCT f.order_id)      AS total_orders,
     SUM(f.quantity)                 AS units_sold,
     SUM(f.net_amount)               AS revenue,
@@ -653,10 +417,11 @@ JOIN core.dim_customer c ON c.customer_sk = f.customer_sk
 GROUP BY ALL;
 ```
 
-Ada keputusan bisnis yang menarik di sini: mart **Sales** memakai kota *saat transaksi terjadi* (versi historis SCD2), karena pertanyaan mereka adalah "di mana penjualan terjadi". Sebaliknya, mart **Marketing** memakai kota *terkini* (`is_current = TRUE`), karena mereka ingin mengirim promo ke alamat pelanggan sekarang. **Data yang sama, dua mart, dua kebutuhan berbeda**, dan keduanya benar. Inilah alasan konkret kenapa kita perlu data mart.
+Kedua mart ternyata butuh kota pelanggan dengan cara yang berbeda. Mart sales memakai kota saat transaksi terjadi, yaitu versi historis dari SCD Type 2, karena mereka ingin tahu di mana penjualan terjadi. Mart marketing memakai kota terkini (`is_current = TRUE`), karena promo dikirim ke alamat pelanggan sekarang. Contoh ini yang akhirnya membuat saya paham kenapa satu tabel untuk semua tim tidak cukup.
+
+Mart marketing memberi label sederhana berdasarkan RFM (recency, frequency, monetary). Di percobaan pertama saya memakai aturan "frekuensi minimal 3 order berarti Loyal". Ternyata hampir semua pelanggan di data sintetis saya belanja lebih dari 3 kali, sehingga hasilnya hanya dua label. Aturannya lalu saya ganti memakai `NTILE(3)`, yaitu membagi pelanggan menjadi tiga kelompok sama besar:
 
 ```sql
--- mart_marketing: label pelanggan berdasarkan RFM sederhana
 CASE
     WHEN NTILE(3) OVER (ORDER BY b.monetary  DESC) = 1
      AND NTILE(3) OVER (ORDER BY b.frequency DESC) = 1 THEN 'Champion'
@@ -666,8 +431,6 @@ CASE
 END AS customer_label
 ```
 
-Hasil di demo:
-
 ```text
 customer_label | customers | avg_monetary
 Champion       |        12 |   37056250
@@ -676,196 +439,93 @@ Loyal          |         5 |   26326800
 Regular        |        28 |   21855571
 ```
 
-**Langkah 6: Rekonsiliasi.** Total revenue di mart **harus** sama dengan total di tabel fakta. Test `mart_reconciles_with_core` di demo memastikan hal ini. Kalau angkanya beda, pasti ada join yang menggandakan atau membuang baris.
-
-**Langkah 7: Serve dengan hak akses yang tepat.**
+Akses diberikan per schema. Contoh di Snowflake atau Redshift:
 
 ```sql
--- Snowflake / Redshift (pola serupa di BigQuery dengan IAM per dataset)
 CREATE ROLE sales_analyst;
 GRANT USAGE  ON SCHEMA mart_sales TO ROLE sales_analyst;
 GRANT SELECT ON ALL TABLES IN SCHEMA mart_sales TO ROLE sales_analyst;
--- Tidak ada GRANT ke schema raw/staging/core → analyst tidak bisa melihat data mentah
 ```
 
-### 3.5 Bentuk Fisik Data Mart
+Role ini tidak diberi akses ke `raw`, `staging`, maupun `core`.
 
-Data mart tidak harus berupa database terpisah. Pilihannya:
+Mart tidak harus berupa database terpisah. Bisa berupa schema seperti di demo, view, project terpisah (kalau biaya atau keamanannya perlu dipisah), atau semantic layer seperti LookML dan dbt Semantic Layer. Saya juga tidak akan membuat mart baru hanya untuk satu laporan sekali pakai, atau kalau isinya hampir sama dengan mart yang sudah ada. Kalau dimensi untuk subjek tersebut belum ada di `core`, lebih baik dimensinya dibuat dulu di sana.
 
-| Opsi | Contoh | Kapan dipakai |
-|---|---|---|
-| **Schema terpisah** di warehouse yang sama | `mart_sales`, `mart_marketing` (demo ini) | Paling umum di cloud; murah, mudah diatur hak aksesnya |
-| **View / materialized view** | `mart_sales.v_daily_sales` | Volume kecil atau butuh data paling segar |
-| **Database/project terpisah** | Project BigQuery khusus Finance | Butuh isolasi biaya/keamanan yang ketat |
-| **Semantic layer** | dbt Semantic Layer, LookML, Power BI dataset | Ingin definisi metrik dipakai ulang di banyak tool BI |
-
-### 3.6 Kapan Membuat Data Mart Baru (dan Kapan Jangan)
-
-**Buat mart baru jika:**
-- Ada tim dengan pertanyaan berulang dan KPI yang jelas.
-- Query dashboard ke core terlalu berat atau terlalu mahal.
-- Ada kebutuhan isolasi akses (misalnya data HR atau finansial).
-
-**Jangan buat mart baru jika:**
-- Hanya untuk satu laporan sekali pakai (cukup query ad-hoc atau view).
-- Isinya hampir sama dengan mart lain. Lebih baik perluas mart yang ada.
-- Belum ada conformed dimension untuk subjek tersebut. Bereskan core dulu, kalau tidak akan lahir silo baru.
-
----
-
-## 4. Menyatukan Semuanya: Arsitektur End-to-End
-
-Berikut gambaran lengkap bagaimana ketiga topik saling terhubung:
+### Gambaran lengkap
 
 ```mermaid
 flowchart LR
-    subgraph SRC["Sumber Data"]
-        APP[(App DB<br/>PostgreSQL)]
-        ADS[Google Ads API]
-        CSV[Spreadsheet<br/>gudang]
+    APP[(App DB)] --> RAW
+    ADS[Google Ads API] --> RAW
+    CSV[Spreadsheet gudang] --> RAW
+    subgraph DWH["Cloud data warehouse"]
+        RAW[raw] --> STG[staging] --> CORE[core]
+        CORE --> MS[mart_sales]
+        CORE --> MM[mart_marketing]
     end
-
-    subgraph DWH["Cloud Data Warehouse"]
-        direction LR
-        RAW["RAW / Bronze<br/>apa adanya<br/>+ _loaded_at"]
-        STG["STAGING / Silver<br/>bersih, tipe benar<br/>VIEW"]
-        CORE["CORE / Gold<br/>star schema<br/>SCD2, incremental<br/>partition + cluster"]
-        subgraph MARTS["DATA MARTS"]
-            MS[mart_sales]
-            MM[mart_marketing]
-            MF[mart_finance]
-        end
-        RAW --> STG --> CORE
-        CORE --> MS
-        CORE --> MM
-        CORE --> MF
-    end
-
-    subgraph CON["Konsumen"]
-        DASH[Dashboard BI]
-        NB[Notebook / ML]
-        REV[Reverse ETL ke CRM]
-    end
-
-    APP -->|"EL: Airbyte / Fivetran / CDC"| RAW
-    ADS --> RAW
-    CSV --> RAW
-    MS --> DASH
-    MM --> REV
-    MM --> NB
-    MF --> DASH
-
-    ORCH{{"Orkestrasi + Test<br/>Airflow · dbt test"}} -.-> STG
-    ORCH -.-> CORE
-    ORCH -.-> MARTS
+    MS --> DASH[Dashboard]
+    MM --> CRM[CRM / kampanye]
 ```
-
-| Topik | Peran dalam arsitektur | Pertanyaan yang dijawab |
-|---|---|---|
-| **Cloud DWH & ELT** | Platform dan cara data mengalir masuk | *Di mana data disimpan dan bagaimana data masuk?* |
-| **Physical Design & Implementasi** | Bagaimana core disimpan, dijalankan, dan dijaga | *Bagaimana supaya cepat, murah, benar, dan andal?* |
-| **Data Mart** | Lapisan penyajian per kebutuhan bisnis | *Bagaimana data sampai ke tangan pengguna dalam bentuk yang mereka pahami?* |
 
 ---
 
-## 5. Hands-on: Menjalankan Mini Warehouse TokoKita
-
-Semua contoh kode di artikel ini berasal dari proyek yang bisa kamu jalankan sendiri dalam waktu kurang dari satu menit. Saya memakai **DuckDB**, sebuah database analitik kolumnar yang berjalan di laptop tanpa server dan tanpa akun cloud, supaya siapa pun bisa mencobanya.
+## 5. Menjalankan demo
 
 ```bash
-git clone https://github.com/<username>/data-warehouse-handbook.git
+git clone https://github.com/Irfaniahimsa/data-warehouse-handbook.git
 cd data-warehouse-handbook/demo
 pip install -r requirements.txt
 python run_pipeline.py
 ```
 
-Apa yang terjadi saat skrip dijalankan:
-
-1. **Batch 1 (Jan–Feb 2025):** 50 pelanggan, 20 produk, dan 400 order dengan data yang sengaja dibuat "kotor" dimuat ke `raw`.
-2. Transformasi berjalan: `staging` → `core` (dim + fakta) → `mart_*`, lalu 8 test dijalankan.
-3. **Batch 2 (Mar 2025):** tiga pelanggan pindah kota ke Bali dan 150+ order baru masuk.
-4. Pipeline dijalankan ulang. Fakta dimuat secara **incremental** (hanya baris baru), dan dimensi pelanggan mencatat riwayat lewat **SCD Type 2**.
+Skrip ini menjalankan dua batch. Batch pertama memuat 50 pelanggan, 20 produk, dan 400 order periode Januari–Februari 2025. Batch kedua memindahkan tiga pelanggan ke Bali dan menambahkan order bulan Maret. Setelah setiap batch, kedelapan test dijalankan.
 
 ```text
 fact_sales: 969 baris setelah batch 1 -> 1334 setelah batch 2
-            (+365 baris baru, baris lama tidak diproses ulang)
 ```
 
-Struktur repo:
+Hanya 365 baris baru yang diproses di batch kedua. Baris lama tidak disentuh lagi.
 
 ```text
-data-warehouse-handbook/
-├── README.md                ← artikel ini
-└── demo/
-    ├── run_pipeline.py      ← orkestrator: EL + transformasi + test
-    ├── requirements.txt
-    └── sql/
-        ├── 01_staging.sql   ← pembersihan & standardisasi (VIEW)
-        ├── 02_dimensions.sql← dim_date, dim_product (SCD1), dim_customer (SCD2)
-        ├── 03_fact_sales.sql← fakta grain order-line, incremental, point-in-time join
-        ├── 04_data_marts.sql← mart_sales & mart_marketing
-        └── 05_tests.sql     ← 8 data quality test
+demo/
+├── run_pipeline.py
+├── requirements.txt
+└── sql/
+    ├── 01_staging.sql
+    ├── 02_dimensions.sql
+    ├── 03_fact_sales.sql
+    ├── 04_data_marts.sql
+    └── 05_tests.sql
 ```
 
-> [!TIP]
-> Ingin melangkah lebih jauh? Coba port folder `sql/` ke **dbt** (`dbt-duckdb` adapter), atau ke BigQuery sandbox (gratis) dan tambahkan `PARTITION BY` + `CLUSTER BY` pada `fact_sales`. Bandingkan jumlah byte yang dipindai sebelum dan sesudahnya di *query plan*.
+Saya memilih DuckDB karena gratis, ringan, dan sama-sama kolumnar seperti warehouse cloud. Konsekuensinya, partisi, distribusi, dan hak akses hanya bisa saya tunjukkan lewat contoh SQL untuk BigQuery, Snowflake, dan Redshift, tidak dijalankan langsung. Rencana berikutnya adalah memindahkan folder `sql/` ke dbt, lalu mencoba `fact_sales` di BigQuery sandbox untuk membandingkan jumlah data yang dipindai dengan dan tanpa partisi.
 
 ---
 
-## 6. Kesalahan Umum yang Saya Temui
+## 6. Penutup
 
-| ❌ Kesalahan | Kenapa bermasalah | ✅ Lebih baik |
-|---|---|---|
-| Tidak menetapkan grain fakta | Double counting saat join; angka "aneh" | Tulis grain sebagai komentar di atas DDL, lalu buat test unik untuk grain |
-| Memakai natural key sebagai PK dimensi | Tidak bisa menyimpan riwayat (SCD2) | Pakai surrogate key |
-| Join fakta ke dimensi SCD2 tanpa rentang waktu | Satu baris fakta terduplikasi untuk setiap versi dimensi | Point-in-time join (`valid_from`/`valid_to`) |
-| Menyimpan uang sebagai `FLOAT` | Error pembulatan | `DECIMAL/NUMERIC` |
-| `SELECT *` pada tabel kolumnar besar | Memindai semua kolom; lambat & mahal | Pilih kolom yang dibutuhkan saja |
-| Tabel fakta besar tanpa partisi | Setiap query memindai seluruh riwayat | Partisi per tanggal + wajibkan filter partisi |
-| Setiap tim membuat mart sendiri langsung dari sumber | "Revenue" punya lima versi berbeda | Dependent mart + conformed dimensions + bus matrix |
-| Tidak ada test | Data rusak baru ketahuan saat rapat direksi | Test grain, FK, not-null, dan rekonsiliasi di setiap run |
+Kalau saya membaca ulang catatan kuliah sekarang, ketiga materi ini ternyata saling berurutan. Cloud warehouse dan ELT menentukan di mana data disimpan dan bagaimana data masuk. Physical design menentukan seberapa cepat dan mahal data itu dibaca, dan test menjaga supaya isinya benar. Data mart menentukan bentuk data yang akhirnya dilihat pengguna.
+
+Yang paling banyak mengajari saya justru kesalahan saat membuat demo: fungsi yang tidak ada di DuckDB, aturan RFM yang menghasilkan dua label saja, dan join SCD tanpa syarat tanggal yang menggandakan baris. Kalau ada yang menemukan kesalahan di tulisan atau kode ini, silakan buka issue di repo ini.
 
 ---
 
-## 7. Penutup
+## 7. Referensi
 
-Kalau harus merangkum artikel ini dalam tiga kalimat:
-
-1. **Cloud data warehouse dan ELT** memindahkan kerja berat ke dalam warehouse, sehingga data mentah bisa disimpan dan logika bisnis bisa diubah kapan saja dengan SQL.
-2. **Physical design** menentukan apakah warehouse kita cepat dan hemat atau lambat dan mahal. Partisi, clustering, distribusi, tipe data, dan materialisasi adalah tuas utamanya, dan test adalah pengamannya.
-3. **Data mart** membawa data ke tangan pengguna dalam bentuk yang mereka pahami. Kuncinya adalah membangunnya dari core yang memakai conformed dimensions, supaya semua orang di perusahaan membicarakan angka yang sama.
-
-Hal yang paling saya pelajari dari mengerjakan proyek kecil ini: **konsep data warehouse baru benar-benar "klik" ketika kita melihatnya rusak**. Saya baru memahami kenapa SCD Type 2 penting setelah melihat sendiri penjualan bulan Januari "berpindah" ke Bali. Jadi, clone repo ini, ubah datanya, rusak sesuatu, lalu lihat test mana yang gagal. Itu cara belajar tercepat.
-
-Terima kasih sudah membaca! Masukan dan diskusi sangat terbuka. Silakan buka *Issue* di repo ini atau hubungi saya di [LinkedIn kamu].
-
----
-
-## 8. Referensi
-
-**Buku**
 1. Kimball, R., & Ross, M. (2013). *The Data Warehouse Toolkit: The Definitive Guide to Dimensional Modeling* (3rd ed.). Wiley.
 2. Inmon, W. H. (2005). *Building the Data Warehouse* (4th ed.). Wiley.
 3. Reis, J., & Housley, M. (2022). *Fundamentals of Data Engineering*. O'Reilly Media.
+4. Google Cloud. Introduction to partitioned tables. https://cloud.google.com/bigquery/docs/partitioned-tables
+5. Google Cloud. Introduction to clustered tables. https://cloud.google.com/bigquery/docs/clustered-tables
+6. Snowflake. Micro-partitions & Data Clustering. https://docs.snowflake.com/en/user-guide/tables-clustering-micropartitions
+7. Snowflake. Clustering Keys & Clustered Tables. https://docs.snowflake.com/en/user-guide/tables-clustering-keys
+8. Amazon Web Services. Distribution styles, Amazon Redshift Database Developer Guide. https://docs.aws.amazon.com/redshift/latest/dg/c_choosing_dist_sort.html
+9. dbt Labs. Configure incremental models. https://docs.getdbt.com/docs/build/incremental-models
+10. dbt Labs. About incremental models. https://docs.getdbt.com/docs/build/incremental-models-overview
+11. Databricks. What is the medallion lakehouse architecture? https://docs.databricks.com/aws/en/lakehouse/medallion
+12. Kimball Group. Enterprise Data Warehouse Bus Matrix. https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/enterprise-data-warehouse-bus-matrix/
+13. Kimball Group. Enterprise Data Warehouse Bus Architecture. https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/enterprise-data-warehouse-bus-architecture/
+14. DuckDB Documentation. https://duckdb.org/docs/
+15. [Nama Mata Kuliah], [Nama Dosen]. Materi Cloud Data Warehouse & ETL/ELT, Physical Design & Data Warehouse Implementation, dan Data Mart Development. [Universitas], 2026.
 
-**Dokumentasi & artikel resmi** (diakses Desember 2026)
-
-4. Google Cloud. *Introduction to partitioned tables.* https://cloud.google.com/bigquery/docs/partitioned-tables
-5. Google Cloud. *Introduction to clustered tables.* https://cloud.google.com/bigquery/docs/clustered-tables
-6. Snowflake. *Micro-partitions & Data Clustering.* https://docs.snowflake.com/en/user-guide/tables-clustering-micropartitions
-7. Snowflake. *Clustering Keys & Clustered Tables.* https://docs.snowflake.com/en/user-guide/tables-clustering-keys
-8. Amazon Web Services. *Distribution styles — Amazon Redshift.* https://docs.aws.amazon.com/redshift/latest/dg/c_choosing_dist_sort.html
-9. dbt Labs. *Configure incremental models.* https://docs.getdbt.com/docs/build/incremental-models
-10. dbt Labs. *About incremental models.* https://docs.getdbt.com/docs/build/incremental-models-overview
-11. Databricks. *What is the medallion lakehouse architecture?* https://docs.databricks.com/aws/en/lakehouse/medallion
-12. Kimball Group. *Enterprise Data Warehouse Bus Matrix.* https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/enterprise-data-warehouse-bus-matrix/
-13. Kimball Group. *Enterprise Data Warehouse Bus Architecture.* https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/enterprise-data-warehouse-bus-architecture/
-14. DuckDB. *Documentation.* https://duckdb.org/docs/
-
-**Materi perkuliahan**
-
-15. [Nama Mata Kuliah], [Nama Dosen]. Materi: *Cloud Data Warehouse & ETL/ELT*, *Physical Design & Data Warehouse Implementation*, *Data Mart Development*. [Universitas], 2026.
-
----
-
-<sub>📝 Artikel ini ditulis sebagai bagian dari portofolio Data Engineering. Seluruh data di demo bersifat sintetis; "TokoKita" adalah perusahaan fiktif.</sub>
+Seluruh data di demo adalah data sintetis, dan TokoKita adalah toko fiktif.
