@@ -1,4 +1,4 @@
-# 🏗️ Dari Data Mentah ke Keputusan Bisnis
+# Dari Data Mentah ke Keputusan Bisnis
 ### Panduan praktis membangun Data Warehouse modern: Cloud DWH & ELT → Physical Design → Data Mart
 
 ![Topic](https://img.shields.io/badge/topic-Data%20Warehouse-blue)
